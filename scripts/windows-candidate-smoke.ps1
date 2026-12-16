@@ -41,6 +41,21 @@ public static class CandidateWindow {
         }, IntPtr.Zero);
         return found;
     }
+    // Failure detail: every top-level window of the process, whatever its state.
+    public static string Describe(int appPid) {
+        var all = new StringBuilder();
+        EnumWindows((w, unused) => {
+            int pid; GetWindowThreadProcessId(w, out pid);
+            if (pid != appPid) return true;
+            var title = new StringBuilder(256);
+            GetWindowText(w, title, 256);
+            Rect r; GetWindowRect(w, out r);
+            all.AppendFormat("window '{0}' visible={1} iconic={2} style=0x{3:x} {4}x{5}\n", title,
+                IsWindowVisible(w), IsIconic(w), GetWindowLong(w, -16), r.Right-r.Left, r.Bottom-r.Top);
+            return true;
+        }, IntPtr.Zero);
+        return all.Length == 0 ? "no top-level windows\n" : all.ToString();
+    }
 }
 '@
 
@@ -89,7 +104,8 @@ try {
     # Chromium can resolve its default user data via Windows known folders rather than APPDATA.
     $appOut = Join-Path $tmp 'desktop.out.log'
     $appErr = Join-Path $tmp 'desktop.err.log'
-    $app = Start-Process -FilePath $exe -ArgumentList "--user-data-dir=`"$roaming\chromium`"" -Environment $envOverrides -WorkingDirectory $install -RedirectStandardOutput $appOut -RedirectStandardError $appErr -PassThru
+    $appLog = Join-Path $tmp 'chromium.log'
+    $app = Start-Process -FilePath $exe -ArgumentList "--user-data-dir=`"$roaming\chromium`" --enable-logging=file --log-file=`"$appLog`"" -Environment $envOverrides -WorkingDirectory $install -RedirectStandardOutput $appOut -RedirectStandardError $appErr -PassThru
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $lastProbe = 'No visible AgentHerd main window'
     do {
@@ -100,9 +116,11 @@ try {
         }
         if ($clock.Elapsed.TotalSeconds -ge 120) {
             # The installed app logs only to its streams and the host log; show both.
-            foreach ($log in @($appOut, $appErr) + @(Get-ChildItem -LiteralPath $tmp -Recurse -Filter 'host*.log' -ErrorAction SilentlyContinue | ForEach-Object FullName)) {
-                if (Test-Path -LiteralPath $log) { Write-Host "--- $log"; Get-Content -LiteralPath $log -Tail 40 | Write-Host }
+            foreach ($log in @($appOut, $appErr, $appLog) + @(Get-ChildItem -LiteralPath $tmp -Recurse -Filter 'host*.log' -ErrorAction SilentlyContinue | ForEach-Object FullName)) {
+                if (Test-Path -LiteralPath $log) { Write-Host "--- $log"; Get-Content -LiteralPath $log -Tail 60 | Write-Host }
             }
+            Write-Host "--- windows of $($app.Id)"
+            Write-Host ([CandidateWindow]::Describe($app.Id))
             Get-ChildItem -Force -LiteralPath $HOME -Filter '.agentherd-location*' | ForEach-Object { Write-Host "profile file $($_.Name) $($_.Length)" }
             throw "Installed main window or matching host.status() did not become ready: $lastProbe"
         }
