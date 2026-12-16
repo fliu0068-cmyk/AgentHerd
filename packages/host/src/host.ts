@@ -21,6 +21,7 @@ import {
   type Mailbox,
   type MailboxKind,
   type MemoryStore,
+  MIJIA_TOOLS,
   type ModelRef,
   type ModelRole,
   type ModelService,
@@ -113,6 +114,8 @@ import type {
   MailboxSourceView,
   MailboxView,
   MemoryView,
+  MijiaDevice,
+  MijiaView,
   ModelProbe,
   ModelsView,
   ModelTest,
@@ -189,6 +192,11 @@ import {
 import { Lark } from "./lark.ts";
 import { mailboxCheck, type ScriptRun } from "./mailbox-sources.ts";
 import { mcpServerFor } from "./mcp-socket.ts";
+import { MijiaAccount, type MijiaRuntime } from "./mijia-account.ts";
+import { MijiaControl } from "./mijia-control.ts";
+import { attachMijiaDesktopBridge, type DesktopParentPort } from "./mijia-desktop-bridge.ts";
+import { mijiaRuntime } from "./mijia-runtime.ts";
+import { mijiaTools } from "./mijia-tools.ts";
 import { LoginRun } from "./model-logins.ts";
 import { PET_CARDS_MAX, PET_HISTORY_MAX, PetFeed, petConversation } from "./pet.ts";
 import { droppedFiles } from "./pet-drop.ts";
@@ -250,6 +258,8 @@ export interface HostOptions {
   wecomCli?: WecomCliPort;
   /** DingTalk auth and office commands (tests replace the pinned CLI). */
   dingTalkCli?: DingTalkCliPort;
+  /** Mi Home stdio worker (tests replace the external runtime). */
+  mijiaRuntime?: MijiaRuntime;
   /** Runs `gh` for following pull requests tasks open (tests replace it). */
   gh?: GhRun;
   /** Runs mailbox scripts; tests pass a fake (ADR 0099). */
@@ -281,6 +291,7 @@ const CONNECTION_SOURCES: Readonly<
   plugin: "插件",
   wecom: "企业微信",
   dingtalk: "钉钉",
+  mijia: "米家",
   composio: "Composio",
 };
 
@@ -351,6 +362,8 @@ export class Host implements HostApi {
   });
   private readonly wecomApps: WecomAccount;
   private readonly dingTalkAccount: DingTalkAccount | undefined;
+  private readonly mijiaAccount: MijiaAccount;
+  private readonly mijiaControl: MijiaControl;
   /** The Herder's guess at the owner's next message, and when it came (ADR 0084). */
   private petSuggestion: { text: string; at: string } | undefined;
 
@@ -436,6 +449,20 @@ export class Host implements HostApi {
           })
         : undefined);
     this.dingTalkAccount = cli === undefined ? undefined : new DingTalkAccount(cli);
+    this.mijiaAccount = new MijiaAccount(
+      undefined,
+      opts.mijiaRuntime ??
+        mijiaRuntime(opts.env?.AGENTHERD_MIJIA_PYTHON ?? process.env.AGENTHERD_MIJIA_PYTHON),
+      () => {
+        this.toolCatalog = undefined;
+        this.mijiaControl.revoke();
+      },
+    );
+    this.mijiaControl = new MijiaControl({
+      current: () => this.mijiaAccount.controlSession(),
+      audit: ({ id, operation, decision, outcome }) =>
+        this.log(`Mi Home control ${id} ${operation} ${decision} ${outcome}`),
+    });
     this.westockCli = new Westock({
       home: opts.home,
       enabled: () => !(this.config().westockOff ?? false),
@@ -719,6 +746,14 @@ export class Host implements HostApi {
           })),
       },
       { connection: "企业微信", tools: () => this.wecomApps.apps() },
+      {
+        connection: "米家",
+        reservedNames: MIJIA_TOOLS,
+        tools: () =>
+          this.mijiaAccount.view().state === "connected"
+            ? mijiaTools(this.mijiaAccount)
+            : undefined,
+      },
       ...(this.dingTalkAccount === undefined
         ? []
         : [
@@ -893,6 +928,32 @@ export class Host implements HostApi {
 
   disconnectDingTalk(): Promise<DingTalkView> {
     return this.dingTalkView(this.dingTalkAccount?.disconnect());
+  }
+
+  async mijia(): Promise<MijiaView> {
+    return this.mijiaAccount.view();
+  }
+
+  startMijiaLogin(): Promise<MijiaView> {
+    return this.mijiaAccount.start();
+  }
+
+  async pollMijiaLogin(): Promise<MijiaView> {
+    const view = await this.mijiaAccount.poll();
+    if (view.state === "connected") this.toolCatalog = undefined;
+    return view;
+  }
+
+  cancelMijiaLogin(): Promise<MijiaView> {
+    return this.mijiaAccount.cancel();
+  }
+
+  disconnectMijia(): Promise<MijiaView> {
+    return this.mijiaAccount.disconnect();
+  }
+
+  mijiaDevices(): Promise<MijiaDevice[]> {
+    return this.mijiaAccount.devices();
   }
 
   mailbox(): MailboxView {
@@ -1120,6 +1181,7 @@ export class Host implements HostApi {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.mijiaControl.stop();
     this.agentList.stop();
     this.socialList.stop();
     this.westockCli.stop();
@@ -1129,7 +1191,7 @@ export class Host implements HostApi {
     this.docHold.stop();
     this.wecomApps.close();
     this.setupRun++;
-    await this.dingTalkAccount?.stop();
+    await Promise.all([this.dingTalkAccount?.stop(), this.mijiaAccount.disconnect()]);
     await this.stopHerd();
   }
 
@@ -1166,6 +1228,7 @@ export class Host implements HostApi {
       protectedLocationFiles: this.opts.protectedLocationFiles,
       channel: this.petFeed.wrap(this.opts.createChannel(locale)),
       binding: config.channel,
+      exactApprovalEnv: this.toolEnv(),
       mode: config.mode ?? "assist",
       locale,
       profiles: this.herdProfiles(),
@@ -1233,20 +1296,30 @@ export class Host implements HostApi {
         ? {}
         : {
             mcpServer: (token: string) => mcpServerFor(this.opts.mcpSocket as string, token),
-            apps: () =>
-              combineApps([
-                this.socialList.tools(this.appList.appTools()),
-                this.feedList.tools(),
-                this.westockCli.tools(),
-                this.danjuanCli.tools(),
-                this.pluginList.tools(),
-                this.docList.tools(),
-                this.wecomApps.apps(),
-                this.dingTalkAccount === undefined
-                  ? undefined
-                  : dingtalkTools(this.dingTalkAccount),
-              ]),
-            appNames: () => [...this.appList.connectedNames(), ...this.wecomApps.connectedNames()],
+            apps: () => {
+              const mijia = mijiaTools(this.mijiaAccount);
+              return combineApps(
+                [
+                  this.socialList.tools(this.appList.appTools()),
+                  this.feedList.tools(),
+                  this.westockCli.tools(),
+                  this.danjuanCli.tools(),
+                  this.pluginList.tools(),
+                  this.docList.tools(),
+                  this.wecomApps.apps(),
+                  this.dingTalkAccount === undefined
+                    ? undefined
+                    : dingtalkTools(this.dingTalkAccount),
+                  mijia,
+                ],
+                new Map([...MIJIA_TOOLS.map((name) => [name, mijia] as const)]),
+              );
+            },
+            appNames: () => [
+              ...this.appList.connectedNames(),
+              ...this.wecomApps.connectedNames(),
+              ...(this.mijiaAccount.view().state === "connected" ? ["米家"] : []),
+            ],
           }),
       agentModels: {
         list: () =>
@@ -1785,6 +1858,11 @@ export class Host implements HostApi {
 
   providers(): ProviderView[] {
     return builtinProviders();
+  }
+
+  /** Internal desktop utility transport only; not a HostApi method. */
+  attachDesktopMijia(port: DesktopParentPort): () => void {
+    return attachMijiaDesktopBridge(port, this.mijiaControl, () => this.toolEnv());
   }
 
   /** The environment tools run in: ours, with `<home>/bin` on the path. */
