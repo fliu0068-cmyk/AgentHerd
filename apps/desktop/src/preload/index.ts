@@ -3,7 +3,7 @@
 import type { HostEvent, HostMethod, RemoteHost } from "@agentherd/host/api";
 import { HOST_METHODS } from "@agentherd/host/api";
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import type { Bridge, PetPose, PetRoom } from "../shared/bridge.ts";
+import type { Bridge, PetPose, PetRoamStep, PetRoom } from "../shared/bridge.ts";
 import type { PetArm, ShortcutState } from "../shared/pet-shortcuts.ts";
 import type { Theme } from "../shared/theme.ts";
 
@@ -35,6 +35,8 @@ const bridge: Bridge = {
     dragStart: () => ipcRenderer.send("pet:drag-start"),
     dragMove: () => ipcRenderer.send("pet:drag-move"),
     dragEnd: () => ipcRenderer.invoke("pet:drag-end") as Promise<boolean>,
+    roamStep: (dx) => ipcRenderer.invoke("pet:roam-step", dx) as Promise<PetRoamStep>,
+    roamEnd: () => ipcRenderer.send("pet:roam-end"),
     resize: (width, height, regions, gripHits) =>
       ipcRenderer.send("pet:resize", width, height, regions, gripHits),
     interacting: (active) => ipcRenderer.send("pet:interacting", active),
@@ -45,7 +47,7 @@ const bridge: Bridge = {
     },
     focus: () => ipcRenderer.send("pet:focus"),
     openApp: (taskId) => ipcRenderer.send("pet:open-app", taskId),
-    openFile: (path) => ipcRenderer.send("pet:open-file", path),
+    openFile: (path) => ipcRenderer.invoke("pet:open-file", path),
     readImage: (path) => ipcRenderer.invoke("pet:read-image", path),
     pathOf: (file) => webUtils.getPathForFile(file),
     onShow(listener) {
@@ -91,6 +93,17 @@ const bridge: Bridge = {
   theme: {
     get: () => ipcRenderer.invoke("app:theme") as Promise<Theme>,
     set: (theme) => ipcRenderer.invoke("app:set-theme", theme) as Promise<void>,
+  },
+  docs: {
+    readImage: (path) => ipcRenderer.invoke("docs:read-image", path) as Promise<string | undefined>,
+    readHtml: (path) => ipcRenderer.invoke("docs:read-html", path) as Promise<string | undefined>,
+    reveal: (path) => ipcRenderer.send("docs:reveal", path),
+    open: (path) => ipcRenderer.send("docs:open", path),
+    onOpen(listener) {
+      const handler = (_e: unknown, id: string) => listener(id);
+      ipcRenderer.on("app:open-doc", handler);
+      return () => ipcRenderer.removeListener("app:open-doc", handler);
+    },
   },
   onOpenTask(listener) {
     const handler = (_e: unknown, taskId: string) => listener(taskId);

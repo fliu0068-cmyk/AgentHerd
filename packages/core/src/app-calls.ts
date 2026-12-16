@@ -5,9 +5,18 @@
 import { randomUUID } from "node:crypto";
 import type { AppHints, Item } from "@agentherd/protocol";
 import { matchRules } from "@agentherd/rules";
+import { readActionChoices } from "./action-choices.ts";
 import { turnPermits } from "./github-watch.ts";
 import type { HerdContext } from "./herd-context.ts";
-import { APP_WRITE, decide, type PipelineResult } from "./pipeline.ts";
+import type { OutsideActionEnd } from "./outside-actions.ts";
+import {
+  type ActionChoice,
+  APP_WRITE,
+  decide,
+  OWNER_LETS,
+  type PipelineResult,
+} from "./pipeline.ts";
+import { isReadOnly } from "./tool-catalog.ts";
 
 /** One app tool an agent wants to run. */
 export interface AppCall {
@@ -51,15 +60,6 @@ function itemFor(ctx: HerdContext, taskId: string, calls: readonly AppCall[]): I
     body,
     risk: "medium",
   };
-}
-
-function isReadOnly(hints: AppHints | undefined): boolean {
-  return (
-    hints?.readOnly === true &&
-    hints.create === false &&
-    hints.update === false &&
-    hints.destructive === false
-  );
 }
 
 function officeProvider(call: AppCall): string | undefined {
@@ -107,6 +107,7 @@ function decideOne(ctx: HerdContext, base: Item, call: AppCall): PipelineResult 
     protectedPaths: ctx.opts.protectedPaths,
     protectedLocationFiles: ctx.opts.protectedLocationFiles,
     ...turnPermits(ctx, base.sessionId),
+    actionChoices: () => readActionChoices(ctx.store),
   };
   const provider = officeProvider(call);
   if (provider !== undefined && policy.mode === "observe") {
@@ -116,11 +117,21 @@ function decideOne(ctx: HerdContext, base: Item, call: AppCall): PipelineResult 
   }
 
   const result = decide(item, policy);
+  return officeConfirms(call, result);
+}
+
+/**
+ * A built-in office write asks the owner even where a rule or the mode would let it run (ADR
+ * 0103, 0105), unless the owner let that action run (ADR 0114).
+ */
+function officeConfirms(call: AppCall, result: PipelineResult): PipelineResult {
+  const provider = officeProvider(call);
   if (
     provider !== undefined &&
     !isReadOnly(call.hints) &&
     result.apply &&
-    result.decision.action === "allow"
+    result.decision.action === "allow" &&
+    !result.decision.reason.startsWith(OWNER_LETS)
   ) {
     return {
       decision: {
@@ -134,6 +145,37 @@ function decideOne(ctx: HerdContext, base: Item, call: AppCall): PipelineResult 
     };
   }
   return result;
+}
+
+/**
+ * What happens to an app tool when the owner has not chosen (ADR 0114): the pipeline's answer
+ * in assist mode with no rules and nothing allowed for a task.
+ */
+export function standardChoice(call: Pick<AppCall, "slug" | "toolkit" | "hints">): ActionChoice {
+  const item: Item = {
+    id: "standard",
+    sessionId: "",
+    profileId: "",
+    cwd: "/",
+    kind: "permission",
+    state: "open",
+    createdAt: new Date(0).toISOString(),
+    toolCall: {
+      kind: "app",
+      title: call.slug,
+      command: call.slug,
+      paths: [],
+      ...(call.hints === undefined ? {} : { appHints: call.hints }),
+    },
+    title: call.slug,
+    body: "",
+    risk: "medium",
+  };
+  const result = officeConfirms(
+    { ...call, title: call.slug, arguments: {} },
+    decide(item, { mode: "assist", rules: [], home: "/" }),
+  );
+  return result.apply && result.decision.action === "allow" ? "allow" : "ask";
 }
 
 /**
@@ -174,7 +216,12 @@ export async function approveAppCalls(
     if (f !== undefined) {
       if (strictest.ruleId !== undefined) {
         f.task.automaticDecisions.push(ctx.texts.byRule(allowed, strictest.ruleId, item.title));
-      } else if (allowed && results.some((r) => r.decision.reason === APP_WRITE)) {
+      } else if (
+        allowed &&
+        results.some(
+          (r) => r.decision.reason === APP_WRITE || r.decision.reason.startsWith(OWNER_LETS),
+        )
+      ) {
         f.task.automaticDecisions.push(ctx.texts.appWrite(item.title));
       }
     }
@@ -235,4 +282,46 @@ export async function approveAppCalls(
     throw new Error(`${officeProvider(call)} call blocked by rule ${ruleId}`);
   }
   return true;
+}
+
+/**
+ * Records the calls that act outside (not read-only) before they run (ADR 0115) and returns what
+ * settles them. Bookkeeping: a failure is only audited and the call still runs.
+ */
+export function recordAppCalls(
+  ctx: HerdContext,
+  taskId: string,
+  calls: readonly AppCall[],
+): ((end: OutsideActionEnd) => void) | undefined {
+  const outside = calls.filter((c) => !isReadOnly(c.hints));
+  if (outside.length === 0) return undefined;
+  const now = () => ctx.clock.now().toISOString();
+  let ids: string[];
+  try {
+    ids = outside.map((c) =>
+      ctx.store.actions.start({ taskId, kind: "app", title: appActionTitle(c), at: now() }),
+    );
+  } catch (error) {
+    ctx.store.audit("actions.error", { taskId, message: (error as Error).message });
+    return undefined;
+  }
+  return (end) => {
+    try {
+      for (const id of ids) ctx.store.actions.settle(id, end, now());
+    } catch (error) {
+      ctx.store.audit("actions.error", { taskId, message: (error as Error).message });
+    }
+  };
+}
+
+/** "Gmail: Send email {"to":…}": what the task needs to check it later (cut by the store). */
+function appActionTitle(call: AppCall): string {
+  if (call.arguments === undefined) return call.title;
+  let args: string;
+  try {
+    args = JSON.stringify(call.arguments) ?? "";
+  } catch {
+    args = "";
+  }
+  return args === "" || args === "{}" ? call.title : `${call.title} ${args}`;
 }

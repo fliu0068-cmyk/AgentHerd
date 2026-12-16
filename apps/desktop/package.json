@@ -16,7 +16,9 @@
   },
   "dependencies": {
     "@agentherd/host": "workspace:*",
-    "@agentherd/protocol": "workspace:*"
+    "@agentherd/protocol": "workspace:*",
+    "@milkdown/crepe": "^7.23.1",
+    "@milkdown/kit": "^7.23.1"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",

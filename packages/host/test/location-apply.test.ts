@@ -253,6 +253,7 @@ describe.runIf(supported)("applyLocationRequest", () => {
     ["CONFIG.JSON", "config.json"],
     ["SECRETS.JSON", "secrets.json"],
     ["WORKTREES", "worktrees"],
+    ["DOCS", "docs"],
     ["feeds/TOLD.JSON", "feeds/told.json"],
     ["plugins/CATALOG.JSON", "plugins/catalog.json"],
     ["logs/HOST.LOG", "logs/host.log"],

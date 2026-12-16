@@ -61,6 +61,7 @@ export const hostDataPaths = {
     kind: "persistent",
   },
   config: { relative: "config.json", kind: "persistent" },
+  docs: { relative: "docs", kind: "persistent" },
   secrets: { relative: "secrets.json", kind: "persistent" },
   run: { relative: "run", kind: "persistent" },
   hostSocket: { relative: "run/herd.sock", kind: "transient" },

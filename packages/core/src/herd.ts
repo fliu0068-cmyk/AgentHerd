@@ -5,9 +5,10 @@
 
 import { join } from "node:path";
 import type { AgentProfile, Inbound, Item, Mode, Rule } from "@agentherd/protocol";
-import { DEFAULT_LOCALE } from "@agentherd/protocol";
+import { DEFAULT_LOCALE, normalizeZcodeProfile, ZCODE_PROFILE } from "@agentherd/protocol";
 import type { OutboundStep } from "@agentherd/rules";
-import { approveAppCalls, blockDeniedOfficePreflight } from "./app-calls.ts";
+import { readActionChoices } from "./action-choices.ts";
+import { approveAppCalls, blockDeniedOfficePreflight, recordAppCalls } from "./app-calls.ts";
 import { Board } from "./board.ts";
 import { type Clock, systemClock } from "./clock.ts";
 import { coreDataPaths } from "./data-home-paths.ts";
@@ -39,6 +40,7 @@ import { type LetterFate, Mailbox, type MailboxPatch, type MailboxSourceInput } 
 import { type JsonRpcMessage, McpGateway } from "./mcp-gateway.ts";
 import { noticeLevels, setNoticeLevel } from "./notices.ts";
 import { Outbox } from "./outbox.ts";
+import { type OutsideAction, shortTitle, UNSURE_SHOWN } from "./outside-actions.ts";
 import { OwnerCommands } from "./owner-commands.ts";
 import { Registry } from "./registry.ts";
 import { Relay, type RelayState } from "./relay.ts";
@@ -97,6 +99,7 @@ export class Herd {
   private readonly opts: HerdOptions;
 
   constructor(opts: HerdOptions) {
+    opts = { ...opts, profiles: opts.profiles.map(normalizeZcodeProfile) };
     this.opts = opts;
     this.mode = opts.mode;
     this.texts = coreTexts(opts.locale ?? DEFAULT_LOCALE);
@@ -152,9 +155,11 @@ export class Herd {
         },
         {
           ...(opts.apps === undefined ? {} : { apps: opts.apps }),
+          ...(opts.catalog === undefined ? {} : { catalog: opts.catalog }),
           approve: (taskId, calls) => approveAppCalls(this.ctx, taskId, calls),
           checkPreflight: (taskId, call) => blockDeniedOfficePreflight(this.ctx, taskId, call),
           denied: (title) => this.texts.appDenied(title),
+          recordApps: (taskId, calls) => recordAppCalls(this.ctx, taskId, calls),
           ack: (taskId, text) => this.runner.ack(taskId, text),
         },
       ),
@@ -182,6 +187,15 @@ export class Herd {
     // `agentherd run` beside a running host must not end or ask about that host's tasks.
     const closeStale = opts.closeStaleTasks !== false;
     const crashed = this.runner.restore(undefined, closeStale);
+    if (closeStale) {
+      // Outside steps that were running when AgentHerd stopped: nobody saw them end (ADR 0115).
+      try {
+        const unsure = this.store.actions.unsureStarted(this.clock.now().toISOString());
+        if (unsure > 0) this.store.audit("actions.unsure", { count: unsure });
+      } catch (error) {
+        this.store.audit("actions.error", { message: (error as Error).message });
+      }
+    }
     const stopped = closeStale ? (this.store.getState<string[]>(INTERRUPTED_STATE) ?? []) : [];
     this.interrupted = [...new Set([...stopped, ...crashed])].filter((id) =>
       this.ctx.following.has(id),
@@ -270,6 +284,7 @@ export class Herd {
           ...(p.ownModels === true ? { ownModels: true } : {}),
         })),
       tasks: () => this.tasks(),
+      taskProfileId: (taskId) => this.ctx.following.get(taskId)?.profile.id,
       openTasks: () => this.openTasks(),
       transcript: (taskId) => this.store.transcript(taskId),
       relayTaskId: () => this.relay()?.taskId,
@@ -277,6 +292,14 @@ export class Herd {
       models: () => this.opts.agentModels?.list() ?? [],
       apps: () => this.opts.appNames?.() ?? [],
       toolNotes: () => this.opts.toolNotes?.() ?? [],
+      ...(this.opts.catalog === undefined ? {} : { catalog: () => this.opts.catalog?.() }),
+      actionChoices: () => readActionChoices(this.store),
+      ...(this.opts.openConnection === undefined
+        ? {}
+        : {
+            openConnection: (name: string, app?: string) =>
+              (this.opts.openConnection as NonNullable<HerdOptions["openConnection"]>)(name, app),
+          }),
       ...(this.opts.feeds === undefined
         ? {}
         : {
@@ -327,8 +350,10 @@ export class Herd {
         turn.catch(() => {});
         return taskId;
       },
-      promptTask: (taskId, text, images) =>
-        void this.promptTask(taskId, text, images, "herder").catch(() => {}),
+      promptTask: (taskId, text, images, ownerAuthorized) =>
+        void this.runner
+          .promptTask(taskId, text, images, "herder", false, ownerAuthorized)
+          .catch(() => {}),
       renameTask: (taskId, name) => this.runner.renameTask(taskId, name),
       cancelTurn: (taskId) => this.cancelTurn(taskId),
       endTask: (taskId) => this.endTask(taskId, this.texts.endedByOwner),
@@ -386,6 +411,20 @@ export class Herd {
   /** All tasks this Herd follows or followed. */
   tasks(): Task[] {
     return allTasks(this.ctx);
+  }
+
+  /**
+   * Whether a task may still name, in a report not sent yet, a document it wrote: one is starting,
+   * in a turn (an approval in it included) or its report is being written (ADR 0108). The stage
+   * alone does not say it: a `herd_report` makes it done before the turn ends.
+   */
+  busy(): boolean {
+    for (const f of this.ctx.following.values()) {
+      if (f.reporting === true || f.starting === true || f.task.stage === "queued") return true;
+      const state = this.ctx.registry.get(f.task.id)?.state;
+      if (state === "starting" || state === "working" || state === "waiting-approval") return true;
+    }
+    return false;
   }
 
   /** A task's conversation; `live` is reply text still being written. */
@@ -474,34 +513,69 @@ export class Herd {
     await send(this.ctx, { kind: "relay", taskId, taskLabel: task.title, active: false });
   }
 
-  /**
-   * Tasks cut off by the last stop or crash: the Herder asks the owner whether to continue them,
-   * with buttons. Its answer goes to the Herder, which continues them with session_prompt. Never
-   * restarted on their own. Without a Herder nobody could act on the answer, so nothing is asked.
-   */
+  /** Offer continuation without starting work. ZCode needs a direct reply to its own notice. */
   private async askToResume(): Promise<void> {
     const ids = this.interrupted;
     this.interrupted = [];
     if (ids.length === 0) return;
     this.store.setState(INTERRUPTED_STATE, []);
-    const tasks = ids
-      .map((id) => this.ctx.following.get(id)?.task)
-      .filter((t): t is Task => t !== undefined)
-      .slice(0, RESUME_ASK_MAX);
+    const tasks: Task[] = [];
+    for (const id of ids.slice(0, RESUME_ASK_MAX)) {
+      const f = this.ctx.following.get(id);
+      if (f === undefined) continue;
+      if (f.profile.id === ZCODE_PROFILE) {
+        await say(this.ctx, this.texts.interruptedZCode(f.task.title), f.task.title, undefined, id);
+      } else {
+        tasks.push(f.task);
+      }
+    }
     if (tasks.length === 0) return;
     const t = this.texts;
     if (this.herder === undefined) {
       // Nobody could act on an answer, but the owner still learns what was cut off.
-      await say(this.ctx, t.interruptedTasks(tasks.map((task) => task.title)));
+      await say(
+        this.ctx,
+        t.interruptedTasks(
+          tasks.map((task) => [task.title, ...this.unsureLines(task.id)].join("\n")),
+        ),
+      );
       return;
     }
     const options =
       tasks.length === 1
         ? [t.resumeYes, t.resumeNo]
         : [t.resumeAll, t.resumeNo, ...tasks.slice(0, 2).map((task) => t.resumeOnly(task.title))];
-    const lines = tasks.map((task) => `- ${task.title}（${task.project} · ${task.agent}）`);
+    const lines = tasks.flatMap((task) => [
+      `- ${task.title}（${task.project} · ${task.agent}）`,
+      ...this.unsureLines(task.id),
+    ]);
     await this.owner.ask(t.resumeQuestion(lines.join("\n")), [...options, t.otherOption]);
     this.store.audit("tasks.resume-asked", { taskIds: tasks.map((task) => task.id) });
+  }
+
+  /** A task's outside actions nobody saw end, for the restart question; then marked told (ADR 0115). */
+  private unsureLines(taskId: string): string[] {
+    try {
+      const unsure = this.store.actions.untold(taskId, "owner");
+      this.store.actions.told(
+        unsure.map((a) => a.id),
+        "owner",
+      );
+      const lines = unsure
+        .slice(0, UNSURE_SHOWN)
+        .map((a) => this.texts.unsureLine(shortTitle(a.title)));
+      if (unsure.length > UNSURE_SHOWN)
+        lines.push(this.texts.unsureMore(unsure.length - UNSURE_SHOWN));
+      return lines;
+    } catch (error) {
+      this.store.audit("actions.error", { taskId, message: (error as Error).message });
+      return [];
+    }
+  }
+
+  /** The outside actions of a task, oldest first (ADR 0115). */
+  actions(taskId: string): OutsideAction[] {
+    return this.store.actions.forTask(taskId);
   }
 
   /** Direct injection does not establish channel provenance. */
@@ -586,6 +660,17 @@ export class Herd {
     await this.runner.letGo(taskId, this.texts.endedByOwner);
   }
 
+  /**
+   * Tells the owner something in the Herder's conversation, without a model call: the line
+   * is sent like any reply and kept with the Herder's lines, so the pet shows it too.
+   * Used by the host for a finished document (ADR 0108).
+   */
+  async tell(text: string, taskId?: string): Promise<void> {
+    this.store.addHerderTurn("herder", text, taskId);
+    this.opts.herderTurnAdded?.();
+    await say(this.ctx, text, undefined, undefined, taskId);
+  }
+
   /** Looks at the tasks that wait on the owner now (tests). */
   checkWaiting(): Promise<void> {
     return this.waits.check();
@@ -649,6 +734,7 @@ export class Herd {
   }
 
   async stop(): Promise<void> {
+    this.runner.stopDispatch();
     await this.herder?.stop();
     this.board.stop();
     this.ctx.watchdog.stop();
@@ -665,6 +751,7 @@ export class Herd {
       if (!f.ended) await this.endTask(f.task.id, this.texts.agentherdStopped);
     }
     await this.runner.settle(STOP_SETTLE_MS);
+    await this.runner.settleLaunches();
     if (cut.length > 0) this.store.setState(INTERRUPTED_STATE, cut);
     await this.ctx.inbox.stop();
     this.ctx.outbox.stop();

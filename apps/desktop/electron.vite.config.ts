@@ -5,7 +5,7 @@ import { defineConfig, externalizeDepsPlugin } from "electron-vite";
 
 // Workspace packages are TypeScript sources; bundle the parts main needs instead of
 // externalizing them. The host itself runs as a separate process (src/main/host-process.ts).
-const bundled = ["@agentherd/host"];
+const bundled = ["@agentherd/host", "@agentherd/protocol"];
 
 export default defineConfig({
   main: {

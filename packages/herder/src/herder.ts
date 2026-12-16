@@ -18,6 +18,7 @@ import { Agent, type AgentMessage, type AgentTool, type StreamFn } from "@agenth
 import { checkHerdUi, herdUiChoices } from "@agentherd/protocol/herd-ui";
 import { guardCheck } from "@agentherd/rules";
 import { type Api, isContextOverflow, type Model } from "@earendil-works/pi-ai";
+import { CATALOG_TOOL_NAMES, catalogTools } from "./catalog-tools.ts";
 import {
   CONTEXT_STATE_KEY,
   CONTEXT_TOOL_NAMES,
@@ -25,15 +26,15 @@ import {
   HerderContext,
   leadingSystem,
   promptOf,
+  reanchorPayloadCache,
   withoutContextMarks,
   withoutMarksDeep,
 } from "./context.ts";
 import { errorKind, HELD_RETRY_MS, RETRY_DELAYS_MS, shortError } from "./errors.ts";
 import { herdUiFixPrompt, herdUiPrompt } from "./herd-ui-prompt.ts";
 import { LOOKUP_TOOL_NAMES, type LookupOptions, lookupTools } from "./lookup.ts";
-import { memoryTools, TURN_MEMORY_HEADING, turnMemory } from "./memory.ts";
+import { memoryTools, RecallCarry, TURN_MEMORY_HEADING, turnMemory } from "./memory.ts";
 import type { TierPlacement } from "./model-guide.ts";
-import { PLUGIN_TOOL_NAMES, pluginTools } from "./plugin-tools.ts";
 import {
   accountsPrompt,
   eventsPrompt,
@@ -50,6 +51,7 @@ import {
   voicePrompt,
 } from "./prompt.ts";
 import { asksForQuiet, shouldStayQuiet } from "./quiet-check.ts";
+import { checkSources, seenLinks, withoutSourceCards } from "./sources.ts";
 import { stylePrompt, withoutEndPeriods } from "./style.ts";
 import { sampleSuggestion } from "./suggest.ts";
 import {
@@ -59,6 +61,7 @@ import {
   pathsInAnswer,
   resolveProject,
   type TurnContext,
+  zcodeRequest,
 } from "./tools.ts";
 
 export interface HerderOptions {
@@ -93,8 +96,8 @@ export interface HerderModel {
 }
 
 type Job = (
-  | { kind: "owner"; text: string; images: OwnerImage[] }
-  | { kind: "answer"; question: string; answer: string; ownerText?: string }
+  | { kind: "owner"; text: string; images: OwnerImage[]; handedBack?: boolean }
+  | { kind: "answer"; question: string; answer: string; ownerText?: string; questionId?: string }
   | { kind: "intake"; text: string; auto: boolean; trial?: boolean }
   | { kind: "scheduled"; schedule: Schedule }
   | { kind: "letters"; delivery: LetterDelivery }
@@ -105,6 +108,8 @@ type Job = (
   pendingId?: string;
   /** When it came, for one the last run received but did not finish. */
   resumedAt?: string;
+  /** A held turn can be retried, but it cannot recreate a ZCode grant. */
+  retried?: boolean;
 };
 
 /** How much of the owner's waiting message a 「重试」 card quotes. */
@@ -112,6 +117,8 @@ const HELD_WORDS_MAX = 30;
 
 /** Where the owner's messages and answers wait until their turn ran (ADR 0062). */
 export const PENDING_STATE_KEY = "herder.pending";
+/** Stable session id forwarded to providers for prompt-cache routing (OpenAI/gateways). */
+export const SESSION_ID_STATE_KEY = "herder.sessionId";
 /** A message older than this is not taken up after a restart: it is no longer what they want. */
 export const PENDING_MAX_AGE_MS = 24 * 60 * 60_000;
 
@@ -158,6 +165,12 @@ export class Herder implements HerderPort {
   private lastOwnerImages: OwnerImage[] = [];
   /** Whether the model reads images; otherwise it gets where they are saved. */
   private readonly seesImages: boolean;
+  /** Stable id sent to providers so prompt-cache routing stays pinned across turns and restarts. */
+  private readonly sessionId: string;
+  /** Recalled memory for the active turn, appended as an ephemeral tail note in transformContext. */
+  private activeTurnMemory = "";
+  /** Entries recent turns brought back; a follow-up within ten minutes keeps them (ADR 0117). */
+  private readonly recallCarry = new RecallCarry();
   /** The whole conversation and its folds (ADR 0045). */
   private readonly context: HerderContext;
   /** The log as last written to the store, to write only what changed. */
@@ -206,6 +219,7 @@ export class Herder implements HerderPort {
     this.ownKey = ownKey;
     this.seesImages = opts.model.input.includes("image");
     this.now = opts.now ?? (() => Date.now());
+    this.sessionId = this.resolveSessionId();
     const log = this.host.herderLog() as AgentMessage[];
     this.context = new HerderContext(
       {
@@ -221,10 +235,12 @@ export class Herder implements HerderPort {
     );
     this.agent = new Agent({
       streamFn: opts.streamFn,
+      sessionId: this.sessionId,
       getApiKey: async (provider) => this.current.apiKey ?? (await ownKey?.(provider)),
       beforeToolCall: async ({ toolCall, args }) => this.check(toolCall.name, args),
+      onPayload: (payload) => reanchorPayloadCache(payload, this.context.ephemeralTail),
       transformContext: async (messages) => {
-        const view = await this.context.project(messages);
+        const view = await this.context.project(messages, { turnMemory: this.activeTurnMemory });
         this.lastView = { input: messages.length, view };
         const prompt = this.keepPrompt(view);
         if (this.context.snapshot !== undefined) {
@@ -246,7 +262,7 @@ export class Herder implements HerderPort {
               ? []
               : memoryTools(this.host.memory, () => this.turn, this.host.embedder)),
             ...(opts.lookup === false ? [] : lookupTools(opts.lookup)),
-            ...pluginTools(this.host),
+            ...catalogTools(this.host),
           ].map(withoutMarksInArgs),
           ...this.context.tools(),
         ],
@@ -264,6 +280,15 @@ export class Herder implements HerderPort {
       folds: this.context.state.blocks.filter((b) => b.active).length,
       repaired: this.context.repaired,
     });
+  }
+
+  /** Persists a stable session id so prompt-cache routing survives turns and restarts. */
+  private resolveSessionId(): string {
+    const saved = this.host.getState<string>(SESSION_ID_STATE_KEY);
+    if (typeof saved === "string" && saved.trim() !== "") return saved;
+    const created = `herder-${randomUUID()}`;
+    this.host.setState(SESSION_ID_STATE_KEY, created);
+    return created;
   }
 
   /** Something that happened to the conversation, kept with the round it happened in. */
@@ -293,7 +318,7 @@ export class Herder implements HerderPort {
     }
   }
 
-  ownerMessage(text: string, images: OwnerImage[] = []): void {
+  ownerMessage(text: string, images: OwnerImage[] = [], handedBack = false): void {
     if (this.stopped) return;
     const id = this.keep({
       id: randomUUID(),
@@ -302,10 +327,10 @@ export class Herder implements HerderPort {
       text,
       images: images.map(({ mimeType, path }) => ({ mimeType, path })),
     });
-    this.enqueue({ kind: "owner", text, images, pendingId: id });
+    this.enqueue({ kind: "owner", text, images, pendingId: id, handedBack });
   }
 
-  ownerAnswer(question: string, answer: string): void {
+  ownerAnswer(question: string, answer: string, questionId?: string): void {
     if (this.stopped) return;
     const id = this.keep({
       id: randomUUID(),
@@ -315,7 +340,13 @@ export class Herder implements HerderPort {
       answer,
       ownerText: this.lastOwnerText,
     });
-    this.enqueue({ kind: "answer", question, answer, pendingId: id });
+    this.enqueue({
+      kind: "answer",
+      question,
+      answer,
+      pendingId: id,
+      ...(questionId === undefined ? {} : { questionId }),
+    });
   }
 
   /**
@@ -396,6 +427,7 @@ export class Herder implements HerderPort {
     this.held = undefined;
     if (this.heldTimer !== undefined) clearTimeout(this.heldTimer);
     this.heldTimer = undefined;
+    job.retried = true;
     this.jobs.unshift(job);
     this.kick();
   }
@@ -486,10 +518,14 @@ export class Herder implements HerderPort {
     this.dropSuggestion();
     let prompt: string;
     let images: OwnerImage[] = [];
+    // Only the immediately following job may consume the last turn's matching confirmation.
+    const confirmation = this.turn.zcodeConfirmation;
     if (job.kind === "owner") {
       images = job.images;
       this.lastOwnerText = job.text;
       this.lastOwnerImages = images;
+      const fresh = job.resumedAt === undefined && job.retried !== true && job.handedBack !== true;
+      const zcode = fresh ? zcodeRequest(job.text) : undefined;
       this.turn = {
         kind: "owner",
         ownerText: job.text,
@@ -498,6 +534,8 @@ export class Herder implements HerderPort {
         asked: false,
         notified: false,
         pickedDirs: pathsIn(job.text, this.host.userHome),
+        ...(zcode === undefined ? {} : { zcode }),
+        ...(fresh ? {} : { resumed: true }),
       };
       if (!job.recorded) this.host.recordTurn("owner", job.text);
       prompt = ownerMessagePrompt(job.text, images, this.host.texts);
@@ -561,6 +599,14 @@ export class Herder implements HerderPort {
       if (this.lastOwnerText === "" && job.ownerText !== undefined)
         this.lastOwnerText = job.ownerText;
       const text = `${this.lastOwnerText}\n${job.answer}`;
+      const folder =
+        job.retried !== true && job.questionId === confirmation?.id
+          ? confirmation?.folders.get(job.answer)
+          : undefined;
+      const zcode =
+        folder === undefined || confirmation === undefined
+          ? undefined
+          : { ...confirmation.request, folder };
       this.turn = {
         kind: "answer",
         ownerText: text,
@@ -573,6 +619,7 @@ export class Herder implements HerderPort {
           ...pathsInAnswer(job.answer, this.host.userHome),
           ...pathsIn(this.lastOwnerText, this.host.userHome),
         ],
+        ...(zcode === undefined ? {} : { zcode }),
       };
       if (!job.recorded) this.host.recordTurn("answer", job.answer);
       prompt = ownerAnswerPrompt(
@@ -593,23 +640,44 @@ export class Herder implements HerderPort {
     }
     // In the message, not the system prompt, so the cached prefix stays the same.
     prompt = `${nowLine(this.now())}\n${prompt}`;
-    // What memory has on this turn's subject, for this turn only (ADR 0101).
+    // What memory has on this turn's subject, for this turn only (ADR 0101). Carried as a separate
+    // ephemeral tail note in transformContext instead of mutating this user message on save, so the
+    // prefix through this turn's user message and tool loop stays cached on the next turn.
     const memory = await this.memoryFor(job);
-    if (memory !== "") prompt = `${prompt}\n\n${memory}`;
     this.refreshSystemPrompt();
     this.host.audit("herder.turn", { kind: job.kind });
-    const done = await this.runWithRetries(job, prompt, images);
+    this.activeTurnMemory = memory;
+    let done: boolean;
+    try {
+      done = await this.runWithRetries(job, prompt, images);
+    } finally {
+      this.activeTurnMemory = "";
+    }
     this.countForReview(prompt, done ? this.lastReply() : "");
     if (!done) {
       if (job.kind === "voice") job.done(undefined);
       return;
     }
     const raw = this.turn.asked ? "" : this.lastReply();
+    // Links the conversation showed before this reply; taken now, before a herd-ui rewrite adds
+    // the reply itself to the conversation (ADR 0116).
+    const seen = seenLinks(this.agent.state.messages);
     // A model that writes its tool calls as text (DeepSeek's DSML) must not reach the owner.
     const said = beforeToolMarkup(raw);
     if (said !== raw) this.host.audit("herder.reply.markup", { kind: job.kind });
-    // Chat style: no 「。」 at the end of a line (ADR 0088).
-    const text = withoutEndPeriods(said === raw ? await this.readableBlocks(job, said) : said);
+    const readable = said === raw ? await this.readableBlocks(job, said) : said;
+    // A source no tool, task or message showed is made up and is taken out; one a search only
+    // listed says so (ADR 0116).
+    const sources = checkSources(readable, seen);
+    if (sources.dropped.length > 0) {
+      this.host.audit("herder.sources.dropped", { kind: job.kind, count: sources.dropped.length });
+    }
+    if (sources.unread.length > 0) {
+      this.host.audit("herder.sources.unread", { kind: job.kind, count: sources.unread.length });
+    }
+    // Chat style: no 「。」 at the end of a line (ADR 0088). A page the 出处 names is not also a
+    // link card (ADR 0116).
+    const text = withoutEndPeriods(withoutSourceCards(sources.text));
     // Tool calls written as text (not a repaired block) mean the voice cannot be trusted.
     if (job.kind === "voice" && said !== raw) {
       this.save();
@@ -737,6 +805,7 @@ export class Herder implements HerderPort {
         streamFn: this.streamFn,
         model,
         ...(apiKey === undefined ? {} : { apiKey }),
+        sessionId: this.sessionId,
         messages: input,
         locale: this.host.locale,
         signal: abort.signal,
@@ -886,7 +955,10 @@ export class Herder implements HerderPort {
     const memory = this.host.memory;
     if (memory === undefined) return "";
     try {
-      return await turnMemory(memory, turnSubject(job, this.lastOwnerText), this.host.embedder);
+      return await turnMemory(memory, turnSubject(job, this.lastOwnerText), this.host.embedder, {
+        carry: this.recallCarry,
+        now: new Date(this.now()),
+      });
     } catch (err) {
       this.host.audit("memory.recall.error", { message: String(err) });
       return "";
@@ -929,7 +1001,6 @@ export class Herder implements HerderPort {
       return accountsPrompt({
         socials: (this.host.socialWatches?.() ?? []).map((s) => ({ name: s.name, ready: s.ready })),
         apps: this.host.apps?.() ?? [],
-        ...(this.host.plugins === undefined ? {} : { plugins: this.host.plugins.list() }),
       });
     } catch {
       return accountsPrompt({ socials: [], apps: [] });
@@ -1003,10 +1074,10 @@ export class Herder implements HerderPort {
         m.role === "toolResult" &&
         !CONTEXT_TOOL_NAMES.has(m.toolName) &&
         !LOOKUP_TOOL_NAMES.has(m.toolName) &&
-        // The Herder's plugin tools are read-only (ADR 0094).
-        !PLUGIN_TOOL_NAMES.has(m.toolName) &&
-        m.toolName !== "stock_quote" &&
-        m.toolName !== "fund_holdings",
+        // The Herder's catalog tools read only; connection_open asks and changes nothing itself.
+        !CATALOG_TOOL_NAMES.has(m.toolName) &&
+        m.toolName !== "WESTOCK_QUOTE" &&
+        m.toolName !== "DANJUAN_HOLDINGS",
     );
     this.agent.state.messages = this.agent.state.messages.slice(0, before);
     this.context.rollback(before - lead);

@@ -124,8 +124,10 @@ export interface AgentView {
 export interface AgentCheck {
   id: string;
   ok: boolean;
-  /** It started but wants the owner to sign in first (ACP authMethods, or an auth error). */
+  /** The failure showed that the owner needs to sign in or fix their credentials. */
   needsLogin: boolean;
+  /** Targeted guidance for failures other than sign-in. */
+  failure?: "spawn" | "backend" | "version";
   /** Name and version the agent reported. */
   agentName?: string;
   agentVersion?: string;
@@ -161,6 +163,19 @@ export interface TranscriptView {
   live: string;
 }
 
+/**
+ * A step of a task that left the Mac or changed something outside it (ADR 0115). `unsure`: it
+ * started and nobody saw it end (AgentHerd or the agent stopped, or the call timed out).
+ */
+export interface OutsideActionView {
+  id: string;
+  kind: "app" | "command" | "publish";
+  title: string;
+  state: "started" | "done" | "failed" | "unsure";
+  startedAt: string;
+  endedAt?: string;
+}
+
 /** One tool call the Herder made in a turn (主管 › 行动记录). */
 export interface HerderActivityStep {
   tool: string;
@@ -173,6 +188,8 @@ export interface HerderActivityStep {
 
 /** One Herder turn, read back from its saved conversation. */
 export interface HerderActivityTurn {
+  /** Position of this turn's prompt in herder_messages (for linking to the context tree). */
+  seq?: number;
   at: string;
   /** What started it. notice: only task reports or other news (turns from before 2026-11). */
   trigger: "owner" | "answer" | "task" | "scheduled" | "intake" | "notice" | "other";
@@ -374,6 +391,11 @@ export interface HerderContextView {
   events: HerderEventView[];
 }
 
+/** Target for fetching the uncut text of one prompt piece or one stored Herder message. */
+export type HerderContextTextTarget =
+  | { kind: "prompt"; part: "system" | "memory" | "tools"; label?: string }
+  | { kind: "message"; seq: number };
+
 /** Returned instead of the view when nothing changed since `known`. */
 export interface HerderContextSame {
   key: string;
@@ -389,18 +411,11 @@ export interface HerderActivityView {
 }
 
 /**
- * Fields of the owner's profile card (ADR 0091), in the order the app shows them. The same list as
- * PROFILE_FIELDS in @agentherd/core; kept here because this file has no runtime imports.
+ * Fields of the owner's profile card (ADR 0091, three since ADR 0118), in the order the app shows
+ * them. The same list as PROFILE_FIELDS in @agentherd/core; kept here because this file has no
+ * runtime imports.
  */
-export const PROFILE_FIELD_NAMES = [
-  "称呼",
-  "身份",
-  "在做",
-  "作息",
-  "回答方式",
-  "喜好",
-  "在意",
-] as const;
+export const PROFILE_FIELD_NAMES = ["称呼", "身份", "回答方式"] as const;
 export type ProfileFieldName = (typeof PROFILE_FIELD_NAMES)[number];
 /** The owner's profile card: the value of each field it has. */
 export type OwnerProfile = Partial<Record<ProfileFieldName, string>>;
@@ -488,6 +503,44 @@ export interface SetupState {
 
 export type ModelTest = { ok: true; reply: string } | { ok: false; message: string };
 
+/** Apps AgentHerd looks in for model services already set up on this computer (ADR 0107). */
+export const FOUND_SOURCE_NAMES: Record<string, string> = {
+  "claude-code": "Claude Code",
+  "cc-switch": "CC Switch",
+  codex: "Codex",
+  dsh: "DeepSeek Harness",
+  pi: "Pi",
+  opencode: "OpenCode",
+  env: "环境变量",
+};
+
+/** A model service another app on this computer is set up with; its key stays in the host. */
+export interface FoundServiceView {
+  id: string;
+  name: string;
+  /** Ids of FOUND_SOURCE_NAMES. */
+  sources: string[];
+  kind: "builtin" | "openai-compatible";
+  provider?: string;
+  baseUrl?: string;
+  api?: CustomApi;
+  models: string[];
+  /** `sk-a…9f2c`. */
+  keyHint: string;
+  /** The AgentHerd service it already is, if any. */
+  added?: { id: string; name: string };
+}
+
+export interface FoundServicesView {
+  /** When the apps were last read; unset before the first look. */
+  at?: string;
+  services: FoundServiceView[];
+  /** Why something an app holds was left out or could not be read. */
+  problems: { source: string; message: string }[];
+  /** How many the owner put away with ×; they stay away across looks and restarts. */
+  hidden: number;
+}
+
 /** What to ask for a model list: a saved service, or the fields of one not saved yet. */
 export interface ProbeTarget {
   /** A saved service: its address, API and key are the defaults for the fields below. */
@@ -514,6 +567,8 @@ export interface SettingsPatch {
   pet?: Partial<PetSettings>;
   /** One of HERDER_WINDOWS. */
   herderWindow?: number;
+  /** Local hour (0–23) when the daily mailbox digest goes out. */
+  mailboxDigestHour?: number;
 }
 
 /** The Herder's working windows the owner can pick (ADR 0097); 0 is the model's whole window. */
@@ -521,12 +576,14 @@ export const HERDER_WINDOWS = [64_000, 128_000, 256_000, 0] as const;
 export const DEFAULT_HERDER_WINDOW = 128_000;
 
 /**
- * The figures that come with the app: two from llm-pet (ADR 0070) and sixteen anime figures from
- * awesome-codex-pet (ADR 0092). Where each comes from is in the desktop's pet/figures.ts.
+ * The figures that come with the app: two from llm-pet (ADR 0070), thirteen from awesome-codex-pet
+ * (Clawd plus twelve anime figures, ADR 0092), and two from Petdex. Where each comes from is in the
+ * desktop's pet/figures.ts.
  */
 export const PET_FIGURES = [
   "deepseek",
   "claude",
+  "clawd",
   "frieren",
   "bocchi",
   "nijika",
@@ -538,11 +595,9 @@ export const PET_FIGURES = [
   "miku",
   "chiikawa",
   "hachiware",
-  "toothless",
-  "luoxiaohei",
-  "tushansusu",
-  "hanli",
-  "wukong",
+  "tomori",
+  "sakiko",
+  "mutsumi",
 ] as const;
 export type PetFigure = (typeof PET_FIGURES)[number];
 
@@ -584,6 +639,8 @@ export interface PetSettings {
    * input and Tab takes it (ADR 0084). One small model call per reply.
    */
   suggest: boolean;
+  /** The pet occasionally strolls along its area on screen while awake and idle. */
+  roam: boolean;
 }
 
 export const PET_ON_TOP = ["always", "busy"] as const;
@@ -604,6 +661,7 @@ export const DEFAULT_PET: PetSettings = {
   onTop: "always",
   overFullscreen: false,
   suggest: true,
+  roam: true,
 };
 
 /** `HH:MM-HH:MM`, both in 00:00–23:59; the hours may cross midnight (ADR 0079). */
@@ -698,6 +756,8 @@ export interface PetView {
 export interface LarkView {
   state: "missing" | "installing" | "no-app" | "signed-out" | "ready" | "failed";
   account?: string;
+  /** The first part of each scope the sign-in holds, sorted (`docs`, `im` …), when signed in. */
+  granted?: string[];
   version?: string;
   problem?: string;
   checkedAt?: string;
@@ -707,6 +767,37 @@ export interface LarkView {
 export interface LarkLogin {
   image: string;
   url: string;
+}
+
+/** Whether AgentHerd asks the owner before an action runs, or lets it run (ADR 0114). */
+export type ActionChoice = "ask" | "allow";
+
+/** A connection whose actions a drawer lists (ADR 0114). */
+export type ConnectionRef =
+  | { kind: "lark" }
+  | { kind: "social"; platform: SocialPlatform }
+  | { kind: "feeds" }
+  | { kind: "westock" }
+  | { kind: "danjuan" }
+  | { kind: "wecom" }
+  | { kind: "dingtalk" }
+  | { kind: "plugin"; id: string }
+  | { kind: "composio"; slug: string };
+
+/** One thing an agent can do through a connection, and whether it asks first (ADR 0114). */
+export interface ConnectionActionView {
+  /** What the pipeline matches: `app:<TOOL_SLUG>` or `lark:<domain>:<read|create|write>`. */
+  key: string;
+  /** What the owner reads. */
+  label: string;
+  /** A longer line, such as the tool's description. */
+  detail?: string;
+  /** A heading the drawer groups actions under (飞书: 云文档, 消息 …). */
+  group?: string;
+  /** What happens when the owner has not chosen: the rules of ADR 0056 and 09-agent-tools §3. */
+  standard: ActionChoice;
+  /** The owner's choice; absent means the standard. */
+  choice?: ActionChoice;
 }
 
 export type FeedSource = "github-trending" | "hacker-news" | "arxiv";
@@ -1042,11 +1133,91 @@ export interface MailboxView {
   digestHour: number;
 }
 
+/** 文档 (ADR 0108): what the YAML at the top of an article says. */
+export interface DocMeta {
+  title: string;
+  summary?: string;
+  by?: string;
+  agent?: string;
+  created?: string;
+  tags: string[];
+  /** `draft` while an agent is still writing it. */
+  status?: string;
+}
+
+/** One article in the library. */
+export interface DocEntry {
+  /** Its path under the docs folder: `PI-Desktop/issue-list` (a folder with index.md) or `notes.md`. */
+  id: string;
+  /** The folder it sits in, "" for the top. */
+  folder: string;
+  title: string;
+  summary?: string;
+  by?: string;
+  created?: string;
+  updated: string;
+  draft: boolean;
+  pinned: boolean;
+}
+
+export interface DocFolder {
+  path: string;
+  name: string;
+  /** Articles directly inside. */
+  count: number;
+}
+
+export interface DocsTree {
+  root: string;
+  folders: DocFolder[];
+  docs: DocEntry[];
+  /** Pinned article ids, in pin order. */
+  pinned: string[];
+  /** False when Git is missing: changes are not kept as versions then. */
+  versioned: boolean;
+}
+
+export interface DocProblem {
+  line?: number;
+  text: string;
+}
+
+/** What the owner changed in an article on the 文档 page (ADR 0108). */
+export interface DocEdit {
+  title: string;
+  summary: string;
+  /** The Markdown body, without the YAML. */
+  body: string;
+  /** `updated` of the article when editing began; the save is refused if the file changed since. */
+  since: string;
+}
+
+export interface DocView extends DocEntry {
+  meta: DocMeta;
+  /** The Markdown after the YAML. */
+  body: string;
+  /** The article file on disk. */
+  path: string;
+  /** The folder its relative pictures and files resolve from. */
+  base: string;
+  chars: number;
+  problems: DocProblem[];
+  /** How many committed versions touch it. */
+  versions: number;
+}
+
+export interface DocChange {
+  id: string;
+  tree: DocsTree;
+}
+
 export interface HostApi {
   status(): HostStatus;
   tasks(): TasksView;
   /** The conversation of one task: prompts, replies and tool calls. */
   transcript(taskId: string): TranscriptView;
+  /** The task's outside actions, oldest first (ADR 0115). */
+  taskActions(taskId: string): OutsideActionView[];
   /** What the Herder did, newest turn first: at most `limit` turns (default 200). */
   herderActivity(limit?: number): HerderActivityView;
   /**
@@ -1059,6 +1230,8 @@ export interface HostApi {
   herderMessages(from: number, to: number): HerderMessageView[];
   /** The original messages of one fold, as text. */
   herderContextFold(blockId: string): string;
+  /** The full text of one prompt part (system/tools/memory) or one stored Herder message. */
+  herderContextText(target: HerderContextTextTarget): string;
   memories(): MemoryView;
   /** Changes an entry's text; the old text stays in its history. */
   editMemory(id: string, text: string): MemoryView;
@@ -1090,6 +1263,19 @@ export interface HostApi {
   cancelLogin(id: string): LoginView;
   /** Asks an OpenAI- or Anthropic-compatible service which models it offers (GET /models). */
   probeModels(target: ProbeTarget): Promise<ModelProbe>;
+  /**
+   * Model services other apps on this computer are set up with (ADR 0107). The first call looks;
+   * later calls give what was found until `findServices` looks again.
+   */
+  foundServices(): FoundServicesView;
+  /** Looks again in every app (the 「探测」 button). */
+  findServices(): FoundServicesView;
+  /** Adds a found service with its key; a custom one without models gets the models it lists. */
+  addFoundService(id: string): Promise<ModelsView>;
+  /** Puts a found service away (×); it is not offered again until `showFoundServices`. */
+  hideFoundService(id: string): FoundServicesView;
+  /** Brings back every found service the owner put away. */
+  showFoundServices(): FoundServicesView;
   /** Starts the one-scan Feishu setup; progress comes as "setup" events. */
   setupFeishu(): SetupState;
   cancelSetup(): SetupState;
@@ -1140,6 +1326,15 @@ export interface HostApi {
   connectLark(): Promise<LarkLogin>;
   testLark(): Promise<{ ok: boolean; message: string; lark: LarkView }>;
   logoutLark(): Promise<LarkView>;
+  /**
+   * Asks the signed-in 飞书 account for more lark-cli domains (`calendar` …) without signing out;
+   * lark-cli adds the new scopes to the ones it holds. A "lark" event comes when done.
+   */
+  grantLark(domains: string[]): Promise<LarkLogin>;
+  /** A connection's actions and whether each asks first (ADR 0114). Empty when it is off. */
+  connectionActions(ref: ConnectionRef): Promise<ConnectionActionView[]>;
+  /** Sets one action to ask or run; null goes back to the standard. */
+  setActionChoice(key: string, choice: ActionChoice | null): void;
   feeds(): FeedView[];
   setFeed(source: FeedSource, on: boolean): FeedView[];
   westock(): Promise<WestockView>;
@@ -1190,6 +1385,18 @@ export interface HostApi {
   mailboxRun(id: string): Promise<MailboxView>;
   /** One look without keeping anything: what the source would bring now. */
   mailboxTry(draft: MailboxDraft): Promise<Letter[]>;
+  /** 文档 (ADR 0108): the folders and articles in ~/.agentherd/docs. */
+  docs(): DocsTree;
+  doc(id: string): DocView;
+  checkDoc(id: string): DocProblem[];
+  createDoc(folder: string, title: string): DocChange;
+  createDocFolder(parent: string, name: string): DocChange;
+  renameDoc(id: string, name: string): DocChange;
+  moveDoc(id: string, folder: string): DocChange;
+  /** Saves what the owner changed on the 文档 page (ADR 0108). */
+  saveDoc(id: string, change: DocEdit): DocView;
+  removeDoc(id: string): DocsTree;
+  pinDoc(id: string, on: boolean): DocsTree;
 }
 
 export type HostMethod = keyof HostApi;
@@ -1213,10 +1420,12 @@ export const HOST_METHODS: readonly HostMethod[] = [
   "status",
   "tasks",
   "transcript",
+  "taskActions",
   "herderActivity",
   "herderContext",
   "herderMessages",
   "herderContextFold",
+  "herderContextText",
   "memories",
   "editMemory",
   "ownerProfile",
@@ -1235,6 +1444,11 @@ export const HOST_METHODS: readonly HostMethod[] = [
   "answerLogin",
   "cancelLogin",
   "probeModels",
+  "foundServices",
+  "findServices",
+  "addFoundService",
+  "hideFoundService",
+  "showFoundServices",
   "setupFeishu",
   "cancelSetup",
   "setupState",
@@ -1265,6 +1479,9 @@ export const HOST_METHODS: readonly HostMethod[] = [
   "connectLark",
   "testLark",
   "logoutLark",
+  "grantLark",
+  "connectionActions",
+  "setActionChoice",
   "feeds",
   "setFeed",
   "westock",
@@ -1301,6 +1518,16 @@ export const HOST_METHODS: readonly HostMethod[] = [
   "mailboxRemove",
   "mailboxRun",
   "mailboxTry",
+  "docs",
+  "doc",
+  "checkDoc",
+  "createDoc",
+  "createDocFolder",
+  "renameDoc",
+  "moveDoc",
+  "saveDoc",
+  "removeDoc",
+  "pinDoc",
 ];
 
 export type HostEvent =
@@ -1318,7 +1545,8 @@ export type HostEvent =
   | { topic: "login"; data: LoginView }
   | { topic: "pet"; data: PetView }
   | { topic: "plugins"; data: PluginView[] }
-  | { topic: "mailbox"; data: MailboxView };
+  | { topic: "mailbox"; data: MailboxView }
+  | { topic: "docs"; data: DocsTree };
 
 /** The same API, asynchronous, as seen by a client. */
 export type RemoteHost = {

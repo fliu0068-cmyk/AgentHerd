@@ -12,6 +12,13 @@ export interface PetPose {
   animate: boolean;
 }
 
+export interface PetRoamStep {
+  /** Signed horizontal pixels actually moved. */
+  moved: number;
+  /** True when the step hit the roam margin or could not move (dragging, docked, panel open). */
+  blocked: boolean;
+}
+
 export interface PetRegion {
   x: number;
   y: number;
@@ -31,6 +38,12 @@ export function hitPetRegion(
 }
 
 /** The desktop pet window's own calls (ADR 0070); main ignores them from other windows. */
+/**
+ * What 打开 did: opened in its app, shown in Finder, no file there any more, or no app could
+ * open it.
+ */
+export type PetFileOpened = "opened" | "shown" | "missing" | "failed";
+
 export interface PetBridge {
   /** A drag on the figure began; main follows the cursor from here. */
   dragStart(): void;
@@ -38,6 +51,10 @@ export interface PetBridge {
   dragMove(dx?: number, dy?: number): void;
   /** Ends the drag; resolves true when the window actually moved. */
   dragEnd(): Promise<boolean>;
+  /** Moves the pet sideways by `dx` px during an autonomous stroll. Missing in older builds. */
+  roamStep?(dx: number): Promise<PetRoamStep>;
+  /** Persists the pet's corner once an autonomous stroll stops. Missing in older builds. */
+  roamEnd?(): void;
   /** Fits the window to the pet and updates its interactive hit regions. */
   resize(
     width: number,
@@ -53,8 +70,12 @@ export interface PetBridge {
   focus?(): void;
   /** Brings up the main window, at a task when one is named (ADR 0072). */
   openApp(taskId?: string): void;
-  /** Opens a file a message names, or shows it in Finder when it is not a document (ADR 0073). */
-  openFile(path: string): void;
+  /**
+   * Opens a file a message names, or shows it in Finder when it is not a document (ADR 0073). An
+   * article in the docs folder opens on the main window's 文档 page instead (ADR 0108). Says what
+   * happened.
+   */
+  openFile(path: string): Promise<PetFileOpened>;
   /**
    * A picture the Herder shows, as a data URL; undefined when it is not a picture main will read
    * (ADR 0075). Missing in older builds.
@@ -90,6 +111,22 @@ export interface PetRoom {
   height: number;
 }
 
+export interface DocsBridge {
+  /** A picture inside the docs folder as a data URL, or undefined. */
+  readImage(path: string): Promise<string | undefined>;
+  /** An HTML file inside the docs folder as text, or undefined. */
+  readHtml(path: string): Promise<string | undefined>;
+  /** Shows a file or folder inside the docs folder in Finder / Explorer. */
+  reveal(path: string): void;
+  /** Opens a file inside the docs folder with its app. */
+  open(path: string): void;
+  /**
+   * The pet's 打开 named an article: the main window shows it on the 文档 page. Gets the
+   * article's id. Returns an unsubscribe function.
+   */
+  onOpen?(listener: (id: string) => void): () => void;
+}
+
 export interface Bridge {
   host: RemoteHost;
   dataDirectory?: DataDirectoryBridge;
@@ -112,6 +149,11 @@ export interface Bridge {
     get(): Promise<Theme>;
     set(theme: Theme): Promise<void>;
   };
+  /**
+   * 文档 (ADR 0108): files beside an article, read by main. Only paths inside the docs folder
+   * are served. Missing in older builds.
+   */
+  docs?: DocsBridge;
   /** The pet asked the main window to show a task. Returns an unsubscribe function. */
   onOpenTask?(listener: (taskId: string) => void): () => void;
 }
