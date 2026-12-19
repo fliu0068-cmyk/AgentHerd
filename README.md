@@ -74,9 +74,13 @@ To use Qwen Code, set up your account and model in `qwen`. Start with `/run qwen
 
 ## Get started
 
-Needs macOS or Windows, Node 22.18+, pnpm and a Feishu (or Lark) account.
+Needs macOS or Windows, Git, Node 22.18+, pnpm and a Feishu (or Lark) account.
+
+If you already have the source, start with `pnpm install` in the repository root.
 
 ```bash
+git clone https://github.com/zszz3/AgentHerd.git
+cd AgentHerd
 pnpm install
 pnpm --filter @agentherd/desktop fetch-agents   # from source: download Pi and Codex
 pnpm --filter @agentherd/desktop start

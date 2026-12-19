@@ -74,9 +74,13 @@ AgentHerd 是一个桌面 App，让 Pi、Codex、Claude Code、Antigravity 和 Z
 
 ## 开始使用
 
-需要 macOS 或 Windows、Node 22.18+、pnpm，以及一个飞书（或 Lark）账号。
+需要 macOS 或 Windows、Git、Node 22.18+、pnpm，以及一个飞书（或 Lark）账号。
+
+如果已有源码，请在仓库根目录从 `pnpm install` 开始执行。
 
 ```bash
+git clone https://github.com/zszz3/AgentHerd.git
+cd AgentHerd
 pnpm install
 pnpm --filter @agentherd/desktop fetch-agents   # 从源码运行时，下载 Pi 和 Codex
 pnpm --filter @agentherd/desktop start
